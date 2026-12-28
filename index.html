@@ -181,7 +181,66 @@ document.getElementById('downloadPromptBtn').addEventListener('click',()=>{const
 document.getElementById('videoRace').addEventListener('change',renderVideoForm);
 document.getElementById('saveVideoNotes').addEventListener('click',()=>{let r=raceBy(v('videoRace'));if(!r){alert('先にレースを登録してください');return}r.videoReview={start:v('noteStart'),backstretch:v('noteBackstretch'),corner:v('noteCorner'),finish:v('noteFinish'),lesson:v('noteLesson'),updatedAt:new Date().toISOString()};let url=v('analysisUrl').trim();if(url)r.videoUrl=url;save();alert('動画分析メモを保存しました')});
 document.getElementById('saveVerification').addEventListener('click',()=>{let r=raceBy(v('videoRace'));if(!r){alert('先にレースを登録してください');return}r.verification={actualPace:v('actualPace'),advantagedHorses:v('advantagedHorses'),disadvantagedHorses:v('disadvantagedHorses'),positionEvidence:v('positionEvidence'),predictionGap:v('predictionGap'),nextRule:v('nextRule'),updatedAt:new Date().toISOString()};save();document.getElementById('verificationStatus').textContent='保存しました：'+new Date(r.verification.updatedAt).toLocaleString('ja-JP');alert('展開検証を保存しました');});
-function renderPred(){let sel=document.getElementById('predRace');if(!sel||!db.races.length){document.getElementById('predFormArea').innerHTML='<p class="empty">先にレースを登録してください。</p>';return}let r=raceBy(sel.value)||db.races[0];if(!r)return;sel.value=r.id;let p=r.picks||(r.picks={axis:[],second:[],third:[],budget:1000});document.getElementById('predFormArea').innerHTML=`
+
+function validateHorses(horses,expectedCount){
+ const errors=[],warnings=[];
+ if(!Array.isArray(horses)||!horses.length){errors.push('出走馬が1頭もありません');return{errors,warnings}}
+ const seenNo=new Set(),seenName=new Map();
+ horses.forEach((h,i)=>{
+  const label=(i+1)+'行目';
+  const noRaw=String(h.no??'').trim(),name=String(h.name??'').trim();
+  if(!/^\d{1,2}$/.test(noRaw)||+noRaw<1||+noRaw>18)errors.push(label+'：馬番「'+(noRaw||'空欄')+'」が1〜18の整数ではありません');
+  else if(seenNo.has(+noRaw))errors.push('馬番'+noRaw+'が重複しています');
+  else seenNo.add(+noRaw);
+  if(!name)errors.push(label+'（馬番'+(noRaw||'?')+'）：馬名が空欄です');
+  else{const key=name.replace(/[\s　]/g,'');if(seenName.has(key))errors.push('馬名「'+name+'」が重複しています（馬番'+seenName.get(key)+'と'+noRaw+'）');else seenName.set(key,noRaw)}
+  const w=String(h.weight??'').trim();
+  if(w&&(!Number.isFinite(+w)||+w<40||+w>70))errors.push(label+'（'+(name||noRaw)+'）：斤量「'+w+'」が40〜70kgの範囲外です');
+  const o=String(h.odds??'').trim();
+  if(o&&(!Number.isFinite(+o)||+o<1||+o>9999))errors.push(label+'（'+(name||noRaw)+'）：単勝オッズ「'+o+'」が1.0〜9999の範囲外です');
+ });
+ const expected=Number(expectedCount)||0;
+ if(expected){
+  if(horses.length!==expected)errors.push('頭数が一致しません：入力'+horses.length+'頭／想定'+expected+'頭');
+  const gaps=Array.from({length:expected},(_,i)=>i+1).filter(n=>!seenNo.has(n));
+  if(gaps.length)errors.push('馬番に欠番があります：'+gaps.join(', '));
+  const over=[...seenNo].filter(n=>n>expected);
+  if(over.length)errors.push('想定頭数'+expected+'頭を超える馬番があります：'+over.join(', '));
+ }else if(seenNo.size){
+  const max=Math.max(...seenNo);
+  const gaps=Array.from({length:max},(_,i)=>i+1).filter(n=>!seenNo.has(n));
+  if(gaps.length)warnings.push('馬番に欠番があります：'+gaps.join(', ')+'（取消・除外で正しい場合はこのまま保存できます）');
+ }
+ const missing=horses.filter(h=>!String(h.jockey??'').trim()||!String(h.weight??'').trim()||!String(h.odds??'').trim()).length;
+ if(missing)warnings.push('騎手・斤量・オッズに空欄がある馬：'+missing+'頭（不明として保存されます）');
+ return{errors,warnings};
+}
+function diffOcrVsOfficial(rows,official){
+ const diffs=[];
+ if(!Array.isArray(official)||!official.length)return diffs;
+ const norm=x=>String(x??'').replace(/[\s　]/g,'');
+ const off=new Map(official.map(h=>[String(h.no),String(h.name||'').trim()]));
+ const seen=new Set();
+ (rows||[]).forEach(h=>{
+  const no=String(h.no??'').trim(),name=String(h.name??'').trim();seen.add(no);
+  if(!off.has(no))diffs.push('馬番'+no+'「'+name+'」は正式JSONにありません（混入の可能性）');
+  else if(norm(off.get(no))!==norm(name))diffs.push('馬番'+no+'：OCR「'+name+'」／正式JSON「'+off.get(no)+'」が一致しません');
+ });
+ official.forEach(h=>{if(!seen.has(String(h.no)))diffs.push('正式JSONの馬番'+h.no+'「'+h.name+'」がOCR候補にありません（抜けの可能性）')});
+ return diffs;
+}
+function computeFactorScore(vals){
+ let total=0,max=0,evaluated=0;
+ const totalMax=FACTORS.reduce((sum,[key,label,w])=>sum+5*w,0);
+ FACTORS.forEach(([key,label,w])=>{
+  const v=vals?vals[key]:null;
+  if(v===null||v===undefined||v==='')return;
+  total+=Number(v)*w;max+=5*w;evaluated++;
+ });
+ if(!evaluated)return{score:null,raw:null,coverage:0,evaluated:0};
+ return{score:total/max*100,raw:total,coverage:max/totalMax,evaluated};
+}
+function renderPred(){window.__pendingExpectedCount=0;window.__horseSource=null;let sel=document.getElementById('predRace');if(!sel||!db.races.length){document.getElementById('predFormArea').innerHTML='<p class="empty">先にレースを登録してください。</p>';return}let r=raceBy(sel.value)||db.races[0];if(!r)return;sel.value=r.id;let p=r.picks||(r.picks={axis:[],second:[],third:[],budget:1000});document.getElementById('predFormArea').innerHTML=`
 <h3>📥 ChatGPTで作成した出走馬JSONを取り込む</h3>
 <p class="muted">スクショをこのアプリ内でOCRせず、ChatGPTで作成した出走馬JSONを選ぶと、馬番・馬名・騎手・斤量・単勝オッズを出走馬欄に反映します。既存データ全体は置き換えません。反映後に内容を確認し「馬リストを保存」を押してください。</p>
 <label>出走馬JSONファイル</label><input id="horseJsonFile" type="file" accept=".json,application/json">
@@ -208,17 +267,17 @@ ${r.videoUrl?`<p class="muted">動画URL：<a href="${esc(r.videoUrl)}" target="
 <div class="warning">馬評価は手動入力です。期待値計算の推定勝率は、あなたが付けた10項目スコアから作る推測であり、事実ではありません。予想時点の記録を残し、結果後に推定の当たり外れを評価してください。</div>`;
 document.getElementById('combos').innerHTML=comboSummary(r);renderFactorScoring(r);renderEV(r)}
 const FACTORS=[['jockey','騎手',1.0],['gate','枠順',0.6],['blood','血統',0.5],['style','脚質',1.0],['lap','過去ラップ',1.0],['pace','展開適性',1.4],['past','過去走',1.0],['workout','追い切り',1.0],['going','馬場・天候',0.8],['weight','馬体重',0.7]];
-function renderFactorScoring(r){const area=document.getElementById('factorScoringArea');if(!area)return;const hs=r.horses||[];if(!hs.length){area.innerHTML='<p class="empty">先に出走馬を登録してください。馬リスト保存後に評価欄が表示されます。</p>';return}const scores=r.factorScores||{};area.innerHTML=hs.map(h=>{const old=scores[String(h.no)]||{};return `<div class="item"><strong>${esc(h.no)}番 ${esc(h.name||'馬名未入力')}</strong><div class="stats">${FACTORS.map(([key,label])=>`<div><label>${label}（0〜5）</label><select id="score_${esc(h.no)}_${key}">${[0,1,2,3,4,5].map(n=>`<option value="${n}" ${+(old[key]??3)===n?'selected':''}>${n}点</option>`).join('')}</select></div>`).join('')}</div></div>`}).join('')+`<button class="btn" type="button" onclick="calculateFactorScores()">総合順位を計算</button><div id="factorResults"></div>`;if(r.factorScores&&r.factorRanking)renderFactorResults(r)}
-function calculateFactorScores(){const r=raceBy(document.getElementById('predRace').value);if(!r||!(r.horses||[]).length)return;const out={};(r.horses||[]).forEach(h=>{const vals={};FACTORS.forEach(([key])=>{vals[key]=+(document.getElementById(`score_${h.no}_${key}`)?.value??3)});out[String(h.no)]=vals});r.factorScores=out;const rank=(r.horses||[]).map(h=>{const vals=out[String(h.no)];const total=FACTORS.reduce((sum,[key,label,w])=>sum+vals[key]*w,0);const max=FACTORS.reduce((sum,[key,label,w])=>sum+5*w,0);return {no:String(h.no),name:h.name||'',score:total/max*100,raw:total}}).sort((a,b)=>b.score-a.score);r.factorRanking=rank;save();renderFactorResults(r);alert('10項目の総合順位を保存しました。必要に応じて買い目候補を反映してください。')}
-function renderFactorResults(r){const el=document.getElementById('factorResults');if(!el)return;const rank=r.factorRanking||[];if(!rank.length){el.innerHTML='';return}el.innerHTML='<h3>総合評価ランキング</h3>'+rank.map((h,i)=>`<div class="item"><strong>${i+1}位：${esc(h.no)}番 ${esc(h.name||'馬名未入力')} <span class="pill">${h.score.toFixed(1)}点 / 100</span></strong></div>`).join('')+`<p class="muted">上位5頭を3連複の候補にする簡易ルールです。推定勝率とEVは下の「期待値計算」で確認できます。</p><button class="btn secondary" type="button" onclick="applyRankPicks()">上位5頭を3連複候補に反映</button>`}
-function applyRankPicks(){const r=raceBy(document.getElementById('predRace').value);if(!r||!(r.factorRanking||[]).length)return;const top=r.factorRanking.slice(0,5).map(h=>h.no);r.picks={...(r.picks||{}),axis:top.slice(0,1),second:top.slice(1,4),third:top.slice(1,5)};save();alert('上位5頭を買い目候補に反映しました。買い目の点数と予算を確認してください。')}
+function renderFactorScoring(r){const area=document.getElementById('factorScoringArea');if(!area)return;const hs=r.horses||[];if(!hs.length){area.innerHTML='<p class="empty">先に出走馬を登録してください。馬リスト保存後に評価欄が表示されます。</p>';return}const scores=r.factorScores||{};area.innerHTML=hs.map(h=>{const old=scores[String(h.no)]||{};return `<div class="item"><strong>${esc(h.no)}番 ${esc(h.name||'馬名未入力')}</strong><div class="stats">${FACTORS.map(([key,label])=>`<div><label>${label}（不明/0〜5）</label><select id="score_${esc(h.no)}_${key}"><option value="" ${old[key]===undefined||old[key]===null||old[key]===''?'selected':''}>不明</option>${[0,1,2,3,4,5].map(n=>`<option value="${n}" ${old[key]!==undefined&&old[key]!==null&&old[key]!==''&&+old[key]===n?'selected':''}>${n}点</option>`).join('')}</select></div>`).join('')}</div></div>`}).join('')+`<button class="btn" type="button" onclick="calculateFactorScores()">総合順位を計算</button><div id="factorResults"></div>`;if(r.factorScores&&r.factorRanking)renderFactorResults(r)}
+function calculateFactorScores(){const r=raceBy(document.getElementById('predRace').value);if(!r||!(r.horses||[]).length)return;const out={};(r.horses||[]).forEach(h=>{const vals={};FACTORS.forEach(([key])=>{const raw=document.getElementById(`score_${h.no}_${key}`)?.value;vals[key]=(raw===undefined||raw==='')?null:+raw});out[String(h.no)]=vals});r.factorScores=out;const rank=(r.horses||[]).map(h=>{const c=computeFactorScore(out[String(h.no)]);return{no:String(h.no),name:h.name||'',score:c.score,raw:c.raw,coverage:c.coverage,evaluated:c.evaluated}}).sort((a,b)=>{if(a.score===null&&b.score===null)return 0;if(a.score===null)return 1;if(b.score===null)return -1;return b.score-a.score});r.factorRanking=rank;save();renderFactorResults(r);const unevaluated=rank.filter(x=>x.score===null).length;const partial=rank.filter(x=>x.score!==null&&x.coverage<1).length;alert('10項目の総合順位を保存しました。'+(unevaluated?`未評価（全項目不明）：${unevaluated}頭は順位・推定勝率の対象外です。`:'')+(partial?`一部項目が不明の馬：${partial}頭（評価済み項目だけで換算しています）。`:''))}
+function renderFactorResults(r){const el=document.getElementById('factorResults');if(!el)return;const rank=r.factorRanking||[];if(!rank.length){el.innerHTML='';return}let pos=0;el.innerHTML='<h3>総合評価ランキング</h3>'+rank.map(h=>{if(h.score===null||h.score===undefined)return `<div class="item"><strong>―：${esc(h.no)}番 ${esc(h.name||'馬名未入力')} <span class="pill">不明（未評価）</span></strong></div>`;pos++;const cov=h.coverage!==undefined&&h.coverage<1?` <span class="pill">評価済み${h.evaluated}/10項目</span>`:'';return `<div class="item"><strong>${pos}位：${esc(h.no)}番 ${esc(h.name||'馬名未入力')} <span class="pill">${h.score.toFixed(1)}点 / 100</span>${cov}</strong></div>`}).join('')+`<p class="muted">上位5頭を3連複の候補にする簡易ルールです。「不明」の項目は中立点として扱わず、評価済み項目だけで換算します。全項目不明の馬は未評価として順位・推定勝率の対象外です。推定勝率とEVは下の「期待値計算」で確認できます。</p><button class="btn secondary" type="button" onclick="applyRankPicks()">上位5頭を3連複候補に反映</button>`}
+function applyRankPicks(){const r=raceBy(document.getElementById('predRace').value);if(!r||!(r.factorRanking||[]).length)return;const top=r.factorRanking.filter(h=>h.score!==null&&h.score!==undefined).slice(0,5).map(h=>h.no);if(top.length<3){alert('評価済みの馬が3頭未満のため、買い目候補に反映できません。先にスコアを入力してください。');return}r.picks={...(r.picks||{}),axis:top.slice(0,1),second:top.slice(1,4),third:top.slice(1,5)};save();alert('評価済み上位'+top.length+'頭を買い目候補に反映しました。買い目の点数と予算を確認してください。')}
 function softmaxProbs(items,temp){let t=Number(temp)>0?Number(temp):10;if(!items.length)return new Map();let max=Math.max(...items.map(x=>x.score));let ex=items.map(x=>Math.exp((x.score-max)/t));let sum=ex.reduce((a,b)=>a+b,0);return new Map(items.map((x,i)=>[String(x.no),sum?ex[i]/sum:0]))}
-function harvilleTrio(pa,pb,pc){let ps=[pa,pb,pc];if(ps.some(p=>!(p>0))||pa+pb+pc>=1)return 0;let perms=[[pa,pb,pc],[pa,pc,pb],[pb,pa,pc],[pb,pc,pa],[pc,pa,pb],[pc,pb,pa]];return perms.reduce((s,[x,y,z])=>s+x*(y/(1-x))*(z/(1-x-y)),0)}
+function harvilleTrio(pa,pb,pc){let ps=[pa,pb,pc];if(ps.some(p=>!(p>0)||p>1))return 0;let sum=pa+pb+pc;if(sum>1){pa/=sum;pb/=sum;pc/=sum}let perms=[[pa,pb,pc],[pa,pc,pb],[pb,pa,pc],[pb,pc,pa],[pc,pa,pb],[pc,pb,pa]];let total=perms.reduce((s,[x,y,z])=>{let d1=1-x,d2=1-x-y;if(d1<=0)return s;return s+x*(y/d1)*(d2>0?z/d2:1)},0);return Math.min(1,Math.max(0,total))}
 function trioProbability(probMap,combo){let nos=String(combo).split('-');if(nos.length!==3)return 0;return harvilleTrio(probMap.get(nos[0])||0,probMap.get(nos[1])||0,probMap.get(nos[2])||0)}
 function fmtPct(p,digits=1){return Number.isFinite(p)?(p*100).toFixed(digits)+'%':'不明'}
 function fmtEv(ev){return Number.isFinite(ev)?(ev>=0?'+':'')+(ev*100).toFixed(0)+'%':'不明'}
 function evStyle(ev){return Number.isFinite(ev)?` style="color:${ev>0?'var(--good)':'#fda4af'};font-weight:700"`:''}
-function renderEV(r){const area=document.getElementById('evArea');if(!area)return;const horses=r.horses||[];const settings=r.evSettings||{};const temp=Number(settings.temp)||10;const ranking=new Map((r.factorRanking||[]).map(x=>[String(x.no),x]));const scored=horses.filter(h=>ranking.has(String(h.no))).map(h=>({no:String(h.no),name:h.name||'',score:ranking.get(String(h.no)).score,odds:Number(h.odds)||0}));
+function renderEV(r){const area=document.getElementById('evArea');if(!area)return;const horses=r.horses||[];const settings=r.evSettings||{};const temp=Number(settings.temp)||10;const ranking=new Map((r.factorRanking||[]).map(x=>[String(x.no),x]));const scored=horses.filter(h=>ranking.has(String(h.no))&&Number.isFinite(ranking.get(String(h.no)).score)).map(h=>({no:String(h.no),name:h.name||'',score:ranking.get(String(h.no)).score,odds:Number(h.odds)||0}));
 const head=`<p class="muted">事実：入力済みの単勝オッズと、あなたが付けた10項目スコア。推測：スコアから作る推定勝率と、Harville法による3連複の推定的中率です。推定が外れればEVも外れます。推定勝率はスコア計算済みの馬だけで合計100%になるよう正規化するため、全頭を登録・採点していないと過大評価になります。オッズ取得時刻：${esc(settings.oddsAsOf||'不明')}</p><div class="row"><div><label>推定の強さ（小さいほどスコア差を強く反映）</label><select id="evTemp" onchange="saveEVSettings()">${[5,8,10,15,20].map(n=>`<option value="${n}" ${temp===n?'selected':''}>${n}${n===10?'（標準）':''}</option>`).join('')}</select></div><div><label>オッズ取得時刻（任意）</label><input id="oddsAsOf" value="${esc(settings.oddsAsOf||'')}" placeholder="例：12/13 14:30" onchange="saveEVSettings()"></div></div>`;
 if(!horses.length){area.innerHTML=head+'<p class="empty">先に出走馬を登録してください。</p>';return}
 if(scored.length<3){area.innerHTML=head+'<p class="empty">期待値計算には、10項目スコアリングで3頭以上の総合順位が必要です。先に「総合順位を計算」を押してください。スコアが無い馬の推定勝率は不明として扱います。</p>';return}
@@ -245,7 +304,8 @@ function effectiveHit(r){let h=formationHit(r);return h===null?r?.result?.hit===
 function comboSummary(r){let c=combos(r.picks||{}),unit=+(r.picks?.unit||100);return `<div class="item"><strong>組み合わせ点数：${c.length}点</strong><p>1点${unit.toLocaleString()}円の場合：${(c.length*unit).toLocaleString()}円</p><p>${c.length?c.map(esc).join(' / '):'馬番を入力して「買い目を計算・保存」を押してください。'}</p></div>`}
 let tesseractLoaderPromise=null;
 function loadTesseract(){if(window.Tesseract)return Promise.resolve(window.Tesseract);if(tesseractLoaderPromise)return tesseractLoaderPromise;tesseractLoaderPromise=new Promise((resolve,reject)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';s.onload=()=>window.Tesseract?resolve(window.Tesseract):reject(new Error('OCRライブラリを読み込めませんでした'));s.onerror=()=>reject(new Error('OCRライブラリの読み込みに失敗しました。通信環境を確認してください。'));document.head.appendChild(s)});return tesseractLoaderPromise}
-function preprocessRaceImage(file){return new Promise((resolve,reject)=>{const img=new Image();const url=URL.createObjectURL(file);img.onload=()=>{try{const scale=Math.min(3,Math.max(2,1800/Math.max(img.naturalWidth,img.naturalHeight)));const c=document.createElement('canvas');c.width=Math.round(img.naturalWidth*scale);c.height=Math.round(img.naturalHeight*scale);const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0,c.width,c.height);const im=ctx.getImageData(0,0,c.width,c.height);for(let i=0;i<im.data.length;i+=4){const gray=im.data[i]*.299+im.data[i+1]*.587+im.data[i+2]*.114;const v=gray>180?255:gray<100?0:Math.round((gray-100)*3.1875);im.data[i]=im.data[i+1]=im.data[i+2]=v;}ctx.putImageData(im,0,0);c.toBlob(blob=>{URL.revokeObjectURL(url);if(blob)resolve(blob);else reject(new Error('画像の前処理に失敗しました'))},'image/png')}catch(e){URL.revokeObjectURL(url);reject(e)}};img.onerror=()=>{URL.revokeObjectURL(url);reject(new Error('画像を開けませんでした'))};img.src=url})}
+function preprocessRaceImage(file){return new Promise((resolve,reject)=>{const img=new Image();const url=URL.createObjectURL(file);img.onload=()=>{try{const scale=Math.min(3,Math.max(2,1800/Math.max(img.naturalWidth,img.naturalHeight)));const c=document.createElement('canvas');c.width=Math.round(img.naturalWidth*scale);c.height=Math.round(img.naturalHeight*scale);const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(img,0,0,c.width,c.height);const im=ctx.getImageData(0,0,c.width,c.height);for(let i=0;i<im.data.length;i+=4){const gray=im.data[i]*.299+im.data[i+1]*.587+im.data[i+2]*.114;const v=gray>180?255:gray<100?0:Math.round((gray-100)*3.1875);im.data[i]=im.data[i+1]=im.data[i+2]=v;}ctx.putImageData(im,0,0);c.toBlob(blob=>{URL.revokeObjectURL(url);if(blob)resolve({blob,scale});else reject(new Error('画像の前処理に失敗しました'))},'image/png')}catch(e){URL.revokeObjectURL(url);reject(e)}};img.onerror=()=>{URL.revokeObjectURL(url);reject(new Error('画像を開けませんでした'))};img.src=url})}
+function binarizeCanvas(ctx,width,height){try{const im=ctx.getImageData(0,0,width,height);for(let i=0;i<im.data.length;i+=4){const gray=im.data[i]*.299+im.data[i+1]*.587+im.data[i+2]*.114;const v=gray>180?255:gray<100?0:Math.round((gray-100)*3.1875);im.data[i]=im.data[i+1]=im.data[i+2]=v}ctx.putImageData(im,0,0)}catch(e){}}
 async function ocrRaceScreenshot(){
  const file=document.getElementById('raceScreenshot')?.files?.[0];
  const status=document.getElementById('ocrStatus');
@@ -258,16 +318,16 @@ async function ocrRaceScreenshot(){
   const img=new Image(); objectUrl=URL.createObjectURL(file);
   await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=()=>reject(new Error('画像を開けませんでした'));img.src=objectUrl});
   const W=img.naturalWidth,H=img.naturalHeight;
-  const fullCanvas=document.createElement('canvas');
-  const scale=Math.min(3,Math.max(2,1800/Math.max(W,H)));
-  fullCanvas.width=Math.round(W*scale);fullCanvas.height=Math.round(H*scale);
-  fullCanvas.getContext('2d').drawImage(img,0,0,fullCanvas.width,fullCanvas.height);
-  const fullBlob=await new Promise(resolve=>fullCanvas.toBlob(resolve,'image/png'));
+  status.textContent='画像を前処理しています（グレースケール・二値化）…';
+  const pre=await preprocessRaceImage(file);
+  const scale=pre.scale, fullBlob=pre.blob;
   status.textContent='出走表全体を読み取り、頭数と行位置を確認しています…';
   worker=await T.createWorker('jpn+eng',1,{logger:m=>{if(m.status==='recognizing text')status.textContent=`文字を読み取り中… ${Math.round((m.progress||0)*100)}%`;}});
   try{await worker.setParameters({preserve_interword_spaces:'1',tessedit_pageseg_mode:T.PSM?.SPARSE_TEXT??11})}catch(e){}
   const full=await worker.recognize(fullBlob);
   const raw=(full.data.text||'').trim();
+  const fullConfidence=Math.round(full.data.confidence||0);
+  window.__ocrFullConfidence=fullConfidence;
   document.getElementById('ocrRawText').value=raw;
   const countMatch=raw.match(/(\d{1,2})\s*頭/);
   let expected=countMatch?Number(countMatch[1]):null;
@@ -320,6 +380,7 @@ async function ocrRaceScreenshot(){
    rowCanvas.width=Math.round(W*2);rowCanvas.height=Math.max(1,Math.round((y1-y0)*2));
    const ctx=rowCanvas.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,rowCanvas.width,rowCanvas.height);
    ctx.drawImage(img,0,y0,W,y1-y0,0,0,rowCanvas.width,rowCanvas.height);
+   binarizeCanvas(ctx,rowCanvas.width,rowCanvas.height);
    const rowBlob=await new Promise(resolve=>rowCanvas.toBlob(resolve,'image/png'));
    const rr=await worker.recognize(rowBlob);
    const lines=(rr.data.text||'').split(/\n+/).map(x=>x.replace(/[|｜]/g,' ').replace(/\s+/g,' ').trim()).filter(Boolean);
@@ -343,11 +404,11 @@ async function ocrRaceScreenshot(){
       name=n;break;
     }
    }
-   structured.push({no:String(i+1),name,jockey,weight:weightMatch?weightMatch[1]:'',odds:(oddsMatch?oddsMatch[1]:a.odds).replace(',','.')});
+   structured.push({no:String(i+1),name,jockey,weight:weightMatch?weightMatch[1]:'',odds:(oddsMatch?oddsMatch[1]:a.odds).replace(',','.'),confidence:Math.round(rr.data.confidence||0)});
   }
   await worker.terminate();worker=null;
   window.__ocrStructuredRows=structured;
-  status.textContent=`全体OCRと行ごとのOCRが完了しました。${structured.length}行を確認表に作成できます。馬名・騎手・斤量・オッズを確認してください。`;
+  status.textContent=`全体OCR（前処理済み・信頼度${fullConfidence}%）と行ごとのOCRが完了しました。${structured.length}行を確認表に作成できます。馬名・騎手・斤量・オッズと各行の信頼度を確認してください。`;
  }catch(e){
   if(worker)try{await worker.terminate()}catch(_){}
   status.textContent='読み取りに失敗しました：'+(e?.message||e)+'。通信環境を確認してください。';
@@ -392,7 +453,7 @@ function makeHorseDraftFromOCR(){
  if(!candidates.length){alert('馬名候補を抽出できませんでした。認識文字欄の馬名・オッズを確認してください。');return}
  const headMatch=raw.match(/(\d{1,2})\s*頭/);const expected=headMatch?+headMatch[1]:null;
  const area=document.getElementById('ocrReviewArea');
- area.innerHTML=`<div class="item"><h3>抽出候補の確認・修正</h3><p class="muted">馬番は画像から確実に読み取れていません。出走表の並び順が正しいと確認できる場合は「抽出順に仮番号を入力」を使えます。仮番号は必ず実際の出走表と照合してください。</p><div class="row"><div><label>出走頭数（画像からの推定）</label><input id="ocrExpectedCount" type="number" min="1" max="18" value="${expected||candidates.length}"></div><div><label>抽出できた候補</label><input id="ocrFoundCount" value="${candidates.length}頭" readonly></div></div><div id="ocrCountWarning" class="warning"></div><div id="ocrCandidateRows">${candidates.slice(0,18).map((name,i)=>{const sr=structured&&structured[i]||{};return `<div class="item ocrCandidate" style="margin:10px 0"><div class="row" style="align-items:end"><div style="max-width:86px"><label>馬番</label><input class="ocrHorseNo" type="number" min="1" max="18" value="${structured&&structured.length===Number(expected||structured.length)?esc(sr.no||''):''}" placeholder="要確認"></div><div style="flex:1"><label>馬名</label><input class="ocrHorseName" value="${esc(name)}"></div><button class="btn secondary" type="button" onclick="this.closest('.ocrCandidate').remove();updateOcrCountWarning()">除外</button></div><div class="row"><div><label>騎手</label><input class="ocrJockey" value="${esc(sr.jockey||'')}" placeholder="騎手名"></div><div><label>斤量（kg）</label><input class="ocrWeight" type="number" min="40" max="70" step="0.5" value="${esc(sr.weight||'')}" placeholder="例 55"></div><div><label>単勝オッズ</label><input class="ocrOdds" type="number" min="1" max="9999" step="0.1" value="${esc(sr.odds||'')}" placeholder="例 12.5"></div></div></div>`}).join('')}</div><div class="row" style="margin-top:10px"><button class="btn secondary" type="button" onclick="fillOcrNumbersInOrder()">抽出順に仮番号を入力</button><button class="btn secondary" type="button" onclick="addOcrCandidateRow()">不足している馬を追加</button><button class="btn" type="button" onclick="confirmOcrHorseDraft()">確認した馬を出走馬欄に反映</button></div></div>`;
+ area.innerHTML=`<div class="item"><h3>抽出候補の確認・修正</h3><p class="muted">馬番は画像から確実に読み取れていません。出走表の並び順が正しいと確認できる場合は「抽出順に仮番号を入力」を使えます。仮番号は必ず実際の出走表と照合してください。</p><div class="row"><div><label>出走頭数（画像からの推定）</label><input id="ocrExpectedCount" type="number" min="1" max="18" value="${expected||candidates.length}"></div><div><label>抽出できた候補</label><input id="ocrFoundCount" value="${candidates.length}頭" readonly></div></div><div id="ocrCountWarning" class="warning"></div><div id="ocrCandidateRows">${candidates.slice(0,18).map((name,i)=>{const sr=structured&&structured[i]||{};return `<div class="item ocrCandidate" style="margin:10px 0"><div class="row" style="align-items:end"><div style="max-width:86px"><label>馬番</label><input class="ocrHorseNo" type="number" min="1" max="18" value="${structured&&structured.length===Number(expected||structured.length)?esc(sr.no||''):''}" placeholder="要確認"></div><div style="flex:1"><label>馬名</label><input class="ocrHorseName" value="${esc(name)}"></div><button class="btn secondary" type="button" onclick="this.closest('.ocrCandidate').remove();updateOcrCountWarning()">除外</button></div>${sr.confidence!==undefined&&sr.confidence!==null?`<p class="muted">OCR信頼度：${esc(sr.confidence)}%${sr.confidence<60?'（低いため要確認）':''}</p>`:''}<div class="row"><div><label>騎手</label><input class="ocrJockey" value="${esc(sr.jockey||'')}" placeholder="騎手名"></div><div><label>斤量（kg）</label><input class="ocrWeight" type="number" min="40" max="70" step="0.5" value="${esc(sr.weight||'')}" placeholder="例 55"></div><div><label>単勝オッズ</label><input class="ocrOdds" type="number" min="1" max="9999" step="0.1" value="${esc(sr.odds||'')}" placeholder="例 12.5"></div></div></div>`}).join('')}</div><div class="row" style="margin-top:10px"><button class="btn secondary" type="button" onclick="fillOcrNumbersInOrder()">抽出順に仮番号を入力</button><button class="btn secondary" type="button" onclick="addOcrCandidateRow()">不足している馬を追加</button><button class="btn" type="button" onclick="confirmOcrHorseDraft()">確認した馬を出走馬欄に反映</button></div></div>`;
  if(!structured)autoFillOcrMetadata(lines);
  updateOcrCountWarning();
  document.querySelectorAll('#ocrCandidateRows .ocrHorseNo,#ocrCandidateRows .ocrHorseName').forEach(el=>el.addEventListener('input',updateOcrCountWarning));
@@ -426,7 +487,24 @@ function autoFillOcrMetadata(lines){
 function fillOcrNumbersInOrder(){const rows=[...document.querySelectorAll("#ocrCandidateRows .ocrCandidate")];const expected=+(document.getElementById("ocrExpectedCount")?.value||0);if(!rows.length){alert("先にスクショを読み取ってください。");return}if(expected&&rows.length!==expected){alert(`出走頭数は${expected}頭、候補は${rows.length}頭です。頭数が一致していないため仮番号は入力しません。不要な候補を除外するか、不足分を追加してください。`);return}if(!confirm("抽出順が実際の出走表の馬番順と一致している場合だけ使用してください。1頭でも抜け・余分な候補があると、以降の番号がずれます。抽出順に1番から仮番号を入力しますか？"))return;rows.forEach((row,i)=>{const input=row.querySelector(".ocrHorseNo");if(input)input.value=String(i+1)});updateOcrCountWarning();alert("仮番号を入力しました。登録前に各馬の馬番と馬名を実際の出走表と照合してください。")}
 function updateOcrCountWarning(){const expected=+(document.getElementById('ocrExpectedCount')?.value||0);const rows=[...document.querySelectorAll('#ocrCandidateRows .ocrCandidate')];const found=rows.length;const named=rows.filter(row=>(row.querySelector('.ocrHorseName')?.value||'').trim()).length;const count=document.getElementById('ocrFoundCount');if(count)count.value=`${found}行（馬名入力済み${named}頭）`;const warn=document.getElementById('ocrCountWarning');if(!warn)return;warn.textContent=expected&&found!==expected?`注意：出走頭数は${expected}頭、候補行は${found}行です。${found<expected?`${expected-found}頭分の行が不足しています。「不足している馬を追加」を押して馬番・馬名を入力してください。`:`候補行が${found-expected}行多いため、不要な行を除外してください。`}`:rows.some(row=>!(row.querySelector('.ocrHorseName')?.value||'').trim())?'頭数は一致していますが、馬名が空欄の行があります。馬名を入力してから反映してください。':'頭数が一致しています。馬番・馬名は実際の出走表と照合してください。';}
 function addOcrCandidateRow(){const area=document.getElementById('ocrCandidateRows');if(!area)return;const rows=[...area.querySelectorAll('.ocrCandidate')];if(rows.length>=18){alert('最大18頭まで追加できます。');return}const used=new Set(rows.map(row=>+(row.querySelector('.ocrHorseNo')?.value||0)));let no=1;while(used.has(no)&&no<=18)no++;const row=document.createElement('div');row.className='item ocrCandidate';row.style.cssText='margin:10px 0';row.innerHTML=`<div class="row" style="align-items:end"><div style="max-width:86px"><label>馬番</label><input class="ocrHorseNo" type="number" min="1" max="18" value="${no<=18?no:''}"></div><div style="flex:1"><label>馬名（追加分）</label><input class="ocrHorseName" placeholder="正確な馬名を入力"></div><button class="btn secondary" type="button" onclick="this.closest('.ocrCandidate').remove();updateOcrCountWarning()">除外</button></div><div class="row"><div><label>騎手</label><input class="ocrJockey" placeholder="騎手名"></div><div><label>斤量（kg）</label><input class="ocrWeight" type="number" min="40" max="70" step="0.5" placeholder="例 55"></div><div><label>単勝オッズ</label><input class="ocrOdds" type="number" min="1" max="9999" step="0.1" placeholder="例 12.5"></div></div>`;area.appendChild(row);row.querySelector('.ocrHorseName').addEventListener('input',updateOcrCountWarning);row.querySelector('.ocrHorseNo').addEventListener('input',updateOcrCountWarning);updateOcrCountWarning();row.scrollIntoView({behavior:'smooth',block:'center'});}
-function confirmOcrHorseDraft(){const rows=[...document.querySelectorAll('#ocrCandidateRows .ocrCandidate')];const seen=new Set(),out=[];for(const row of rows){const no=(row.querySelector('.ocrHorseNo')?.value||'').trim();const name=(row.querySelector('.ocrHorseName')?.value||'').trim();if(!name){alert('馬名が空欄の行があります。不要な行は「除外」、必要な馬は馬名を入力してください。');return}if(!no||+no<1||+no>18){alert(`「${name}」の実際の馬番を1〜18で入力してください。抽出順から番号を自動決定しません。`);return}if(seen.has(no)){alert(`馬番${no}が重複しています。出走表と照合して修正してください。`);return}seen.add(no);const jockey=(row.querySelector('.ocrJockey')?.value||'').trim();const weight=(row.querySelector('.ocrWeight')?.value||'').trim();const odds=(row.querySelector('.ocrOdds')?.value||'').trim();out.push(`${no},${name},相手,,${jockey},${weight},${odds}`)}if(!out.length){alert('出走馬候補がありません。');return}const expected=+(document.getElementById('ocrExpectedCount')?.value||0);if(expected&&out.length!==expected){alert(`出走頭数は${expected}頭ですが、反映候補は${out.length}頭です。頭数を一致させてから反映してください。`);return}if(expected&&seen.size!==expected){alert('馬番が揃っていません。実際の出走表と照合してください。');return}document.getElementById('horsesInput').value=out.join('\n');document.getElementById('ocrStatus').textContent=`${out.length}頭を出走馬欄に反映しました。内容を確認して「馬リストを保存」を押してください。`;document.getElementById('horsesInput').scrollIntoView({behavior:'smooth',block:'center'});}
+function confirmOcrHorseDraft(){
+ const rows=[...document.querySelectorAll('#ocrCandidateRows .ocrCandidate')];
+ const horses=rows.map(row=>({no:(row.querySelector('.ocrHorseNo')?.value||'').trim(),name:(row.querySelector('.ocrHorseName')?.value||'').trim(),jockey:(row.querySelector('.ocrJockey')?.value||'').trim(),weight:(row.querySelector('.ocrWeight')?.value||'').trim(),odds:(row.querySelector('.ocrOdds')?.value||'').trim()}));
+ if(!horses.length){alert('出走馬候補がありません。');return}
+ const expected=+(document.getElementById('ocrExpectedCount')?.value||0);
+ const check=validateHorses(horses,expected);
+ if(check.errors.length){alert('反映を停止しました。以下を修正してください（候補行は削除していません）。\n・'+check.errors.join('\n・'));return}
+ const race=raceBy(document.getElementById('predRace')?.value);
+ const official=(race&&race.officialHorses&&race.officialHorses.length)?race.officialHorses:(window.pendingHorseJson?window.pendingHorseJson.normalized:null);
+ const diffs=diffOcrVsOfficial(horses,official);
+ if(diffs.length){alert('正式JSONとの照合で不一致があるため、反映を停止しました。候補行は削除していません。馬番・馬名を修正するか、正式JSONを取り込み直してください。\n・'+diffs.join('\n・'));return}
+ if(check.warnings.length&&!confirm('確認してください。\n・'+check.warnings.join('\n・')+'\nこの内容で出走馬欄に反映しますか？'))return;
+ const out=horses.map(h=>`${h.no},${h.name},相手,,${h.jockey},${h.weight},${h.odds}`);
+ document.getElementById('horsesInput').value=out.join('\n');
+ window.__horseSource='ocr';window.__pendingExpectedCount=expected||horses.length;
+ document.getElementById('ocrStatus').textContent=`${out.length}頭を出走馬欄に反映しました${official?'（正式JSONとの照合一致）':'（正式JSON未取込のため照合なし）'}。内容を確認して「馬リストを保存」を押してください。`;
+ document.getElementById('horsesInput').scrollIntoView({behavior:'smooth',block:'center'});
+}
 window.pendingHorseJson=null;
 function importHorseJson(){
  const file=document.getElementById('horseJsonFile')?.files?.[0];
@@ -452,17 +530,14 @@ function importHorseJson(){
    normalized.sort((a,b)=>a.no-b.no);
    const meta=data.race||{};
    const expected=Number(data.expectedCount||meta.expectedCount||0);
-   const gaps=expected?Array.from({length:expected},(_,i)=>i+1).filter(n=>!seen.has(n)):[];
-   if(expected&&normalized.length!==expected)throw new Error(`JSONは${normalized.length}頭、指定頭数は${expected}頭です。ファイルを確認してください。`);
-   if(expected&&gaps.length)throw new Error('馬番に欠番があります：'+gaps.join(', '));
+   const check=validateHorses(normalized,expected);
+   if(check.errors.length)throw new Error(check.errors.join('／'));
    window.pendingHorseJson={normalized,meta,expected,fileName:file.name};
    const selected=raceBy(document.getElementById('predRace')?.value);
    const metaText=[meta.date,meta.track,meta.raceNumber?meta.raceNumber+'R':'',meta.name].filter(Boolean).join('｜');
    const targetText=selected?[selected.date,selected.track,selected.name].filter(Boolean).join('｜'):'レース未選択';
-   const missing=normalized.filter(h=>!h.jockey||!h.weight||!h.odds).length;
-   const warningBits=[];
+   const warningBits=[...check.warnings];
    if(expected&&normalized.length!==expected)warningBits.push('頭数不一致');
-   if(missing)warningBits.push(`騎手・斤量・オッズに空欄がある馬：${missing}頭`);
    if(selected&&meta.name&&!String(selected.name||'').includes(meta.name)&&!String(meta.name).includes(selected.name||''))warningBits.push('JSONのレース名と選択中のレース名が異なる可能性');
    status.textContent=`${file.name} を読み取りました。${normalized.length}頭を確認用に表示しています。まだ出走馬欄には反映していません。`;
    preview.innerHTML=`<div class="item"><h3>取り込み前の確認</h3><p><strong>JSON内のレース：</strong>${esc(metaText||'レース情報なし')}</p><p><strong>現在選択中：</strong>${esc(targetText)}</p><p><strong>頭数：</strong>${normalized.length}頭${expected?` / 指定 ${expected}頭`:''}</p>${warningBits.length?`<div class="warning">${warningBits.map(esc).join('。')}。内容を出走表と照合してください。</div>`:'<p class="muted">馬番の重複・指定頭数は検証済みです。馬名とオッズの正確さは元の出走表と照合してください。</p>'}<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:10px"><thead><tr><th style="text-align:left;padding:6px;border-bottom:1px solid var(--line)">馬番</th><th style="text-align:left;padding:6px;border-bottom:1px solid var(--line)">馬名</th><th style="text-align:left;padding:6px;border-bottom:1px solid var(--line)">騎手</th><th style="text-align:left;padding:6px;border-bottom:1px solid var(--line)">斤量</th><th style="text-align:left;padding:6px;border-bottom:1px solid var(--line)">オッズ</th></tr></thead><tbody>${normalized.map(h=>`<tr><td style="padding:6px;border-bottom:1px solid var(--line)">${h.no}</td><td style="padding:6px;border-bottom:1px solid var(--line)">${esc(h.name)}</td><td style="padding:6px;border-bottom:1px solid var(--line)">${esc(h.jockey||'—')}</td><td style="padding:6px;border-bottom:1px solid var(--line)">${esc(h.weight||'—')}</td><td style="padding:6px;border-bottom:1px solid var(--line)">${esc(h.odds||'—')}</td></tr>`).join('')}</tbody></table></div><p class="muted">次のボタンを押すと、現在選択中のレースの出走馬欄へ反映します。反映後も「馬リストを保存」を押すまでは保存されません。</p><button class="btn" type="button" onclick="applyPendingHorseJson()">確認して出走馬欄へ反映</button><button class="btn secondary" type="button" onclick="cancelPendingHorseJson()">取り込みをキャンセル</button></div>`;
@@ -486,13 +561,34 @@ function applyPendingHorseJson(){
  const lines=pending.normalized.map(h=>[h.no,h.name,h.rank,h.reason,h.jockey,h.weight,h.odds].map(x=>String(x).replace(/,/g,'，')).join(',')).join('\n');
  const area=document.getElementById('horsesInput');if(!area){status.textContent='出走馬欄が見つかりません。';return}
  area.value=lines;area.scrollIntoView({behavior:'smooth',block:'center'});
+ target.officialHorses=pending.normalized.map(h=>({no:h.no,name:h.name}));
+ target.expectedCount=pending.expected||pending.normalized.length;
+ target.horseDataSource={type:'json',fileName:pending.fileName||'',at:new Date().toISOString()};
+ window.__horseSource='json';window.__pendingExpectedCount=target.expectedCount;
  status.textContent=`${target.name} の出走馬欄に${pending.normalized.length}頭を反映しました。馬名・騎手・斤量・オッズを確認して「馬リストを保存」を押してください。`;
  document.getElementById('horseJsonPreview').innerHTML='<div class="item"><strong>反映しました</strong><p>出走馬欄の内容を確認し、「馬リストを保存」を押してください。</p></div>';
  window.pendingHorseJson=null;
 }
 function cancelPendingHorseJson(){window.pendingHorseJson=null;document.getElementById('horseJsonPreview').innerHTML='';document.getElementById('horseJsonStatus').textContent='取り込みをキャンセルしました。'}
 function parseHorseLine(line){let p=line.split(',').map(x=>x.trim());if(p.length>=7)return {no:p[0],name:p[1],rank:p[2],reason:p.slice(3,-3).join('，'),jockey:p[p.length-3],weight:p[p.length-2],odds:p[p.length-1]};return {no:p[0]||'',name:p[1]||'',rank:p[2]||'',reason:p[3]||'',jockey:p[4]||'',weight:p[5]||'',odds:p[6]||''}}
-function saveHorses(){let r=raceBy(document.getElementById('predRace').value);if(!r)return;r.horses=document.getElementById('horsesInput').value.split('\n').map(s=>s.trim()).filter(Boolean).map(parseHorseLine);if(r.factorScores){const valid=new Set(r.horses.map(h=>String(h.no)));Object.keys(r.factorScores).forEach(no=>{if(!valid.has(no))delete r.factorScores[no]})}save();alert('馬リストを保存しました')}
+function saveHorses(){
+ let r=raceBy(document.getElementById('predRace').value);if(!r)return;
+ const horses=document.getElementById('horsesInput').value.split('\n').map(x=>x.trim()).filter(Boolean).map(parseHorseLine);
+ const expected=r.expectedCount||window.__pendingExpectedCount||0;
+ const check=validateHorses(horses,expected);
+ if(check.errors.length){alert('保存を停止しました。以下を修正してください。\n・'+check.errors.join('\n・'));return}
+ const official=(r.officialHorses&&r.officialHorses.length)?r.officialHorses:null;
+ const diffs=diffOcrVsOfficial(horses,official);
+ if(diffs.length&&!confirm('正式JSONとの照合で不一致があります。\n・'+diffs.join('\n・')+'\n不一致を承知でこの内容を保存しますか？（キャンセルで保存停止）'))return;
+ if(check.warnings.length&&!confirm('確認してください。\n・'+check.warnings.join('\n・')+'\nこの内容で保存しますか？'))return;
+ const prevByNo=new Map((r.horses||[]).map(h=>[String(h.no),h]));
+ r.horses=horses;
+ if(expected)r.expectedCount=expected;
+ if(window.__horseSource)r.horseDataSource={type:window.__horseSource,at:new Date().toISOString()};
+ if(r.factorScores){const valid=new Set(r.horses.map(h=>String(h.no)));Object.keys(r.factorScores).forEach(no=>{const prev=prevByNo.get(no);const now=r.horses.find(h=>String(h.no)===no);if(!valid.has(no)||(prev&&now&&prev.name!==now.name))delete r.factorScores[no]})}
+ if(r.factorRanking){const valid=new Set(r.horses.map(h=>String(h.no)));r.factorRanking=r.factorRanking.filter(x=>valid.has(String(x.no)))}
+ save();alert('馬リストを保存しました（検証済み：'+horses.length+'頭'+(official?'、正式JSON照合'+(diffs.length?'不一致を承知で保存':'一致'):'')+'）');
+}
 function savePicks(){let r=raceBy(document.getElementById('predRace').value);if(!r)return;r.picks={axis:parseNos('axis'),second:parseNos('second'),third:parseNos('third'),budget:+v('budget')||0,unit:+v('unit')||100};save();document.getElementById('combos').innerHTML=comboSummary(r)}
 function saveReasoning(){let r=raceBy(document.getElementById('predRace').value);if(r){r.reasoning=v('reasoning');save();alert('予想根拠を保存しました')}}
 document.getElementById('predRace').addEventListener('change',renderPred);
